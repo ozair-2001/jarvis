@@ -63,11 +63,21 @@ async def run(name: str, dry_run: bool = False) -> str | None:
         return None
     try:
         proc = await asyncio.create_subprocess_exec(
-            "shortcuts", "run", real, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+            "shortcuts",
+            "run",
+            real,
+            # With a pipe for stdin `shortcuts run` waits to read the
+            # shortcut's input from it, so give it an empty one.
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
         _, err = await asyncio.wait_for(proc.communicate(), timeout=30)
-    except (OSError, asyncio.TimeoutError):
-        return f'shortcut "{real}" did not finish'
+    except OSError:
+        return f'shortcut "{real}" could not start'
+    except asyncio.TimeoutError:
+        proc.kill()
+        return f'shortcut "{real}" did not finish in 30 seconds'
     if proc.returncode:
         return f'shortcut "{real}" failed: {err.decode(errors="replace").strip()[:200]}'
     return None
