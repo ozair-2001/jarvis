@@ -23,6 +23,7 @@ from ..act.executor import ExecResult, type_refusal
 from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
+from .. import home
 from .. import draw
 from ..commands import (
     GUIDE_VERBS,
@@ -1429,7 +1430,12 @@ class Brain:
         refocus_error = refocus_error or await self._still_in_front(cmd)
         changes0 = getattr(self.ring, "changes", None)  # counted, not timed: see _settle
         seq0 = getattr(self.ring, "seq", None)
-        if refocus_error:
+        if cmd.verb == "home":
+            # The user's own Jarvis shortcut, run here with `shortcuts run`:
+            # nothing goes to the client's mouse or keyboard.
+            res = ExecResult(cmd, error=await home.run(cmd.args["text"], dry_run=self.cfg.dry_run))
+            res.posted_t = self.clock.now()
+        elif refocus_error:
             res = ExecResult(cmd, error=refocus_error)
         else:
             res = await self.executor.execute(

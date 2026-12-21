@@ -1855,6 +1855,14 @@ class SafetyGate:
         return None
 
     def rule_check(self, cmd: Command, held: Iterable[str] = ()) -> Verdict | None:
+        if cmd.verb == "home":
+            # Only the user's own shortcuts in the Shortcuts app's Jarvis
+            # folder run: they put them there for Jarvis to use.
+            from .. import home
+
+            if home.find(cmd.args["text"]) is None:
+                return Verdict("deny", f"no shortcut with that name in the Shortcuts app's {home.FOLDER} folder")
+            return Verdict("allow", "the user's own Jarvis shortcut", asked_by_user=True)
         if cmd.verb in TEXT_VERBS:
             text = cmd.args["text"]
             v = self.text_rules(text)

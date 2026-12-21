@@ -348,7 +348,11 @@ def system_prompt(
     platform = resolve_platform(platform)
     prompt = _guide_prompt(platform, draw) if guide else _platform_prompt(platform)
     if app_client and not guide and platform == "macos":
-        prompt = prompt.replace(_MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES + _default_browser_line(mac_default_browser())).replace(
+        from .. import home
+
+        prompt = prompt.replace(
+            _MAC_SPOTLIGHT_LINE, _MAC_OPEN_LINES + _default_browser_line(mac_default_browser()) + home.prompt_line()
+        ).replace(
             "wait MS ", OPEN_COMMAND_LINE + "wait MS ", 1
         )
     if not draw:

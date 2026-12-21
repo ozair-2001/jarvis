@@ -387,3 +387,30 @@ def test_end_to_end_a_claude_prompt_is_typed_and_sent_without_a_confirmation(mon
     for task in ("ask Claude for a poem and send it to Bob on WhatsApp", "کلوڈ سے نظم لکھواؤ اور احمد کو واٹس ایپ پر بھیج دو"):
         seen, acted = asyncio.run(go("drive", task))
         assert [e for e in seen if e["type"] == "confirm.request"], task
+
+
+def test_home_runs_only_jarvis_folder_shortcuts(monkeypatch):
+    import asyncio
+
+    from freefall import home
+    from freefall.commands import parse_line
+    from freefall.decide.local import LocalDecider
+    from freefall.safety.gate import SafetyGate
+
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+    monkeypatch.setattr(home, "jarvis_shortcuts", lambda max_age=30.0: ["TV On", "TV Off"])
+    gate = SafetyGate(LocalDecider(), live=True, confirm=None, platform="macos")
+
+    def verdict(line):
+        cmd = parse_line(line, width=1280, height=832)
+        cmd = getattr(cmd, "command", None) or cmd
+        return gate.ordered_verdict(cmd, asyncio.run(gate.assess(cmd, None, "Task: turn off the TV", app=None)))
+
+    assert verdict('home "tv off"').action == "allow"
+    assert verdict('home "Erase Disk"').action == "deny"
+    assert asyncio.run(home.run("TV Off", dry_run=True)) is None
+    assert asyncio.run(home.run("Erase Disk", dry_run=True))
+    assert '"TV On", "TV Off"' in home.prompt_line()
+    assert home.prompt_line([]) == ""
