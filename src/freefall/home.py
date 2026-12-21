@@ -26,6 +26,12 @@ def jarvis_shortcuts(max_age: float = 30.0) -> list[str]:
     if _cache[1] and now - _cache[0] < max_age:
         return _cache[1]
     try:
+        # A folder name that does not exist lists every shortcut, so check
+        # the folder is there first.
+        folders = subprocess.run(["shortcuts", "list", "--folders"], capture_output=True, text=True, timeout=5).stdout
+        if FOLDER.casefold() not in {f.strip().casefold() for f in folders.splitlines()}:
+            _cache = (now, [])
+            return []
         out = subprocess.run(
             ["shortcuts", "list", "--folder-name", FOLDER], capture_output=True, text=True, timeout=5
         ).stdout
