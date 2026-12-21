@@ -29,11 +29,14 @@ def jarvis_shortcuts(max_age: float = 30.0) -> list[str]:
         # A folder name that does not exist lists every shortcut, so check
         # the folder is there first.
         folders = subprocess.run(["shortcuts", "list", "--folders"], capture_output=True, text=True, timeout=5).stdout
-        if FOLDER.casefold() not in {f.strip().casefold() for f in folders.splitlines()}:
+        # Matched ignoring case ("jarvis" works), then listed by its exact
+        # name: the folder filter itself is case-sensitive.
+        real = next((f.strip() for f in folders.splitlines() if f.strip().casefold() == FOLDER.casefold()), None)
+        if real is None:
             _cache = (now, [])
             return []
         out = subprocess.run(
-            ["shortcuts", "list", "--folder-name", FOLDER], capture_output=True, text=True, timeout=5
+            ["shortcuts", "list", "--folder-name", real], capture_output=True, text=True, timeout=5
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return _cache[1]
