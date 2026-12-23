@@ -334,8 +334,18 @@ final class AppState: ObservableObject {
     @Published var label: BuddyState = .idle
     @Published var tasks: [TaskRecord] = []
     @Published var draft = ""
-    @Published var listening = false
-    @Published var live = false
+    @Published var listening = false { didSet { overlay.model.micOpen = listening || live } }
+    /// The microphone stays open without holding the keys: a tap on the talk
+    /// shortcut, or the microphone button. Another tap, Stop, Esc twice or
+    /// `handsFreeQuiet` seconds with nothing to do closes it.
+    @Published private(set) var handsFree = false
+    private var talkDownAt: TimeInterval?
+    private var lastWork: TimeInterval = 0
+    /// Shorter than this is a tap, not a hold.
+    static let tapSeconds: TimeInterval = 0.35
+    static let handsFreeQuiet: TimeInterval = 120
+    static let handsFreeEnded = "Stopped listening: nothing to do"
+    @Published var live = false { didSet { overlay.model.micOpen = listening || live } }
     @Published var liveDetail: String?
     /// The model that transcribes on this Mac (LocalSpeechModel id); "" = in the cloud.
     @Published var speechModel: String {
@@ -943,6 +953,8 @@ final class AppState: ObservableObject {
     /// What the app does with a session's events. Separate from opening it,
     /// so tests can drive a session that never connects anywhere.
     func wire(_ s: ClientSession) {
+        s.talkShortcut = companion.talk
+        s.events.stoppedByUser = { [weak self] in self?.dropListening() }
         s.events.connected = { [weak self, weak s] created in
             guard let self, let s, self.session === s else { return }
             self.status = .connected
@@ -1006,7 +1018,11 @@ final class AppState: ObservableObject {
             self?.demoSaid = text
             self?.showAnswer(text)
         }
-        s.events.label = { [weak self] l in self?.label = BuddyState(label: l.label) }
+        s.events.label = { [weak self] l in
+            guard let self else { return }
+            self.label = BuddyState(label: l.label)
+            self.lastWork = self.audioClock()
+        }
         // The companion shows the brain's resting Listening only while the
         // mic is open; the stall stop (`checkMicrophoneAudio`) closes it too.
         s.microphoneOpen = { [weak self] in self.map { $0.listening || $0.live } ?? false }
@@ -1285,6 +1301,11 @@ final class AppState: ObservableObject {
             }
             return
         }
+        if handsFree, now - lastWork >= Self.handsFreeQuiet, ![.thinking, .working, .waiting].contains(label) {
+            dropListening()
+            overlay.model.showError(Self.handsFreeEnded)
+            return
+        }
         // The first warning too waits for a free pill: over Waiting it would
         // answer the pending confirmation no. Once the pill is free, the next
         // check shows it (audioWarningShowing is set either way).
@@ -1341,6 +1362,56 @@ final class AppState: ObservableObject {
         overlay.model.set(state: .idle)
     }
 
+    /// The talk shortcut went down: start listening, or end hands-free listening.
+    func talkDown() {
+        talkDownAt = nil
+        if handsFree { stopListening(); return }
+        talkDownAt = audioClock()
+        startListening()
+    }
+
+    /// The talk shortcut came up. After a tap the microphone stays open, when
+    /// speech becomes text on this Mac: the brain then acts on each phrase as
+    /// it is said. With cloud speech it hears nothing before the release.
+    func talkUp() {
+        guard let down = talkDownAt else { return }  // this press ended hands-free listening
+        talkDownAt = nil
+        guard listening, !live else { return }
+        if voiceKeptLocal, audioClock() - down < Self.tapSeconds {
+            keepListening()
+        } else {
+            stopListening()
+        }
+    }
+
+    private func keepListening() {
+        handsFree = true
+        lastWork = audioClock()
+    }
+
+    /// The microphone button: a click opens it, another closes it.
+    func toggleListening() {
+        if listening { stopListening(); return }
+        startListening()
+        if listening, voiceKeptLocal { keepListening() }
+    }
+
+    /// Close the microphone and send nothing more: the user stopped
+    /// everything, or hands-free listening ran out.
+    func dropListening() {
+        handsFree = false
+        guard listening, !live else { return }
+        mic.stop()
+        endAudioCapture()
+        listening = false
+        overlay.model.setMicLevel(0)
+        if overlay.model.state == .listening { overlay.model.set(state: .idle) }
+    }
+
+    /// Jarvis is busy with a task: its own state stays on the pill, and a
+    /// confirmation stays open (leaving Waiting answers it no).
+    private var pillShowsWork: Bool { [.thinking, .working, .waiting].contains(overlay.model.state) && label != .idle && label != .listening }
+
     /// Push to talk: hold ⌃Space. In Live mode the mic is already open.
     func startListening() {
         session?.stopSpeaking()  // the talk shortcut silences Freefall at once
@@ -1359,7 +1430,7 @@ final class AppState: ObservableObject {
         do {
             try mic.start()
             listening = true
-            overlay.model.set(state: .listening)
+            if !pillShowsWork { overlay.model.set(state: .listening) }
         } catch {
             endAudioCapture()
             overlay.model.showError("Microphone unavailable")
@@ -1371,8 +1442,9 @@ final class AppState: ObservableObject {
         mic.stop()
         endAudioCapture()
         listening = false
+        handsFree = false
         session?.endAudio()
-        overlay.model.set(state: .thinking)
+        if !pillShowsWork { overlay.model.set(state: .thinking) }
     }
 
     // MARK: - Companion: microphone, answer, memory

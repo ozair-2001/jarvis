@@ -75,6 +75,18 @@ public struct Shortcut: Codable, Equatable, Hashable, Sendable {
         return m
     }
 
+    /// The modifiers as CGEventFlags raw bits (`modifiers(fromFlags:)` the other way).
+    public var flagBits: UInt64 {
+        modifiers.reduce(0) { bits, m in
+            switch m {
+            case .control: return bits | 0x0004_0000
+            case .option: return bits | 0x0008_0000
+            case .shift: return bits | 0x0002_0000
+            case .cmd: return bits | 0x0010_0000
+            }
+        }
+    }
+
     /// "⌃Space", "⌥⌘K".
     public var display: String {
         modifiers.sorted().map(\.symbol).joined() + Self.keyName(keyCode)

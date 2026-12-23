@@ -106,6 +106,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "provider",
         "stt",
         "stt_early",
+        "act_while_speaking",
+        "phrase_pause_ms",
         # Live mode streams screen frames and the microphone to live_provider,
         # and sends screen crops to the grounder.
         "live_provider",
@@ -265,6 +267,12 @@ class Config:
     # (audio/early.py). "auto": only when speech-to-text stays on this
     # computer; "on": any vendor (a cloud service may be called twice); "off".
     stt_early: str = "auto"
+    # Start on the first complete phrase while the talk keys are still held (or
+    # hands-free listening is on), and give a running task what is said next.
+    # Needs early transcription (stt_early), so by default only with
+    # speech-to-text on this computer. False: nothing starts before release.
+    act_while_speaking: bool = True
+    phrase_pause_ms: int = 700  # a pause this long ends a phrase
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"

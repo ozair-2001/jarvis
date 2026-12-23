@@ -10,6 +10,10 @@
                             the running task instead of starting a new one
 
 Stop words are whole utterances only, so "stop the timer" stays a task.
+  phrase_ready(text)        False for a phrase that was clearly cut short
+                            ("open", "search for the"): the session waits for more
+  is_yes(text), is_no(text) a bare answer to an open confirmation
+  is_noise_phrase(text)     a line Whisper is known to write for noise or breath
 """
 
 from __future__ import annotations
@@ -140,3 +144,48 @@ def is_stop(text: str) -> bool:
     # "stop, stop" / "arrête arrête"
     parts = s.split()
     return len(parts) in (2, 3) and len(set(parts)) == 1 and parts[0] in _STOP_WORDS
+
+
+# Words a request never ends on: more is coming.
+_DANGLING = {
+    _norm(w)
+    for w in (
+        "a an the and or then but to in on at for of with from by into about my your this so also because "
+        "that's um uh اور پھر और फिर aur phir et puis y luego und dann و ثم"
+    ).split()
+}
+
+
+def phrase_ready(text: str) -> bool:
+    """Is this phrase, said before a pause, enough to act on? Three words or
+    more (or a few characters in a script without spaces) that do not trail off."""
+    t = clean_transcript(text)
+    if not t or t.endswith((",", "...", "…", "-", "،", "、")):
+        return False
+    words = _norm(t).split()
+    if not words or words[-1] in _DANGLING:
+        return False
+    return len(words) >= 3 or any(len(w) >= 5 and unicodedata.category(w[0]) == "Lo" for w in words)
+
+
+_YES = {_norm(w) for w in ("yes", "yeah", "yep", "ok", "okay", "sure", "go ahead", "do it", "haan", "ہاں", "جی", "हाँ")}
+_NO = {_norm(w) for w in ("no", "nope", "don't", "do not", "no don't", "don't do it", "nahi", "نہیں", "नहीं")}
+
+
+def is_yes(text: str) -> bool:
+    return _norm(clean_transcript(text)) in _YES
+
+
+def is_no(text: str) -> bool:
+    return _norm(clean_transcript(text)) in _NO
+
+
+# What Whisper writes for a breath, a click or music in an open microphone.
+_NOISE_PHRASES = {
+    _norm(w)
+    for w in ("you", "thank you", "thanks", "bye", "thanks for watching", "thank you for watching", "please subscribe")
+}
+
+
+def is_noise_phrase(text: str) -> bool:
+    return _norm(clean_transcript(text)) in _NOISE_PHRASES

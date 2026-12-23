@@ -96,6 +96,9 @@ public final class BuddyModel: ObservableObject {
     @Published public var bubble: Bubble?
     @Published public var confirm: Confirm?
     @Published public var micLevel: Double = 0
+    /// The microphone is open, whatever Jarvis is doing: the listening rings
+    /// show while it works too.
+    @Published public var micOpen = false
     @Published public var ink: [Ink] = []
     @Published public var visible = true
     @Published public private(set) var burstStart: Double?

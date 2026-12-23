@@ -72,10 +72,12 @@ async def run(name: str, dry_run: bool = False) -> str | None:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, err = await asyncio.wait_for(proc.communicate(), timeout=30)
     except OSError:
         return f'shortcut "{real}" could not start'
-    except asyncio.TimeoutError:
+    try:
+        async with asyncio.timeout(30):
+            _, err = await proc.communicate()
+    except TimeoutError:
         proc.kill()
         return f'shortcut "{real}" did not finish in 30 seconds'
     if proc.returncode:

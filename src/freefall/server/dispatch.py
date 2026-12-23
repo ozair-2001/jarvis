@@ -118,6 +118,18 @@ def _reported_name(name: str) -> str:
     return _unside(normalize_key(k) or k)
 
 
+def hard_to_undo(cmd: Command) -> bool:
+    """Lines that commit something even when the gate lets them run unasked:
+    Return, deleting, closing, pasting, a typed line break and home shortcuts.
+    They wait while the user is still talking ("... no, not that one")."""
+    if cmd.verb == "press":
+        keys = {_unside(k) for k in cmd.args.get("keys", [])}
+        return bool(keys & {"return", "enter", "delete", "forwarddelete", "forward_delete"}) or (
+            bool(keys & {"cmd", "control"}) and bool(keys & {"w", "q", "v", "s"})
+        )
+    return cmd.verb == "home" or (cmd.verb in ("type", "el_type") and "\n" in cmd.args.get("text", ""))
+
+
 class WireGate(SafetyGate):
     def __init__(self, session, decider):
         self.s = session
@@ -177,15 +189,19 @@ class WireGate(SafetyGate):
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
-        approved = await s.request(
-            key,
-            "confirm.request",
-            60,
-            confirm_id=key,
-            cmd_id=s.cmd_id,
-            summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
-            countdown_s=60,
-        )
+        s.asking = key  # what the user says next may answer or withdraw it (Session.take_words)
+        try:
+            approved = await s.request(
+                key,
+                "confirm.request",
+                60,
+                confirm_id=key,
+                cmd_id=s.cmd_id,
+                summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
+                countdown_s=60,
+            )
+        finally:
+            s.asking = None
         await s.label("Working")
         return approved is True
 
@@ -515,7 +531,9 @@ class SessionBrain(Brain):
             # Guide mode refuses acting lines before they get a command id.
             return await Brain._dispatch(self, cmd, timing, frame, assessment, plan)
         s = self.executor.s
-        if (self.interrupted.is_set() or self.killswitch.stopped) and not self._releasing:
+        # `s.stopping`: a stop is cancelling this run, which takes a few loop
+        # steps to arrive here; a line already read must not go out meanwhile.
+        if (self.interrupted.is_set() or self.killswitch.stopped or s.stopping) and not self._releasing:
             self._not_run(cmd)
             if assessment:
                 assessment.cancel()
@@ -526,6 +544,17 @@ class SessionBrain(Brain):
             return  # past this turn's mouse-drawing limit: no command id, the run goes on next turn
         if self.refuses_long_type(cmd, timing, assessment):
             return  # too long for Windows Drive: no command id, the model splits it next turn
+        if s.mid_request() and cmd.verb in MUTATING | {"home"}:
+            # They are still talking. Steps that are easy to undo go on; one
+            # that asks, or commits something, waits for the end of the phrase.
+            if hard_to_undo(cmd) or (assessment is not None and (await assessment).action == "confirm"):
+                await s.wait_for_words(self)
+            if self._stopping():
+                self._not_run(cmd)
+                self.confirmed.append(f"{cmd.as_written} (skipped: interrupted)")
+                if assessment is not None:
+                    assessment.cancel()
+                return
         if not s.local:
             self.executor.held.keys = list(s.state.get("held", []))
         s.serial += 1

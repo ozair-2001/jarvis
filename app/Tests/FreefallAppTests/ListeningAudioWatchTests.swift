@@ -25,7 +25,7 @@ private final class FakeMic: MicrophoneStreaming {
 }
 
 @MainActor
-private func watchState(_ mic: FakeMic) -> AppState {
+private func watchState(_ mic: FakeMic, speech: String = "") -> AppState {
     KeychainStore.service = "ai.freefall.listening-watch-tests"
     let suite = "ai.freefall.app.listening-watch-tests"
     let store = UserDefaults(suiteName: suite)!
@@ -34,7 +34,7 @@ private func watchState(_ mic: FakeMic) -> AppState {
     s.keyIsSaved = { _ in false }
     s.chatgptSignIn = .chatgpt
     s.agentAccounts = [.codex: .signedIn, .claude: .missing, .antigravity: .missing]
-    s.speechModel = ""
+    s.speechModel = speech
     s.provider = "OpenAI"
     s.model = "gpt-6-luna"
     s.captureMode = .screen
@@ -346,4 +346,81 @@ private func runOverlayErrorReset(_ state: AppState) {
     mic.emit(Data(repeating: 0, count: 1920))  // nor does the recovery
     #expect(state.overlay.model.state == .waiting && state.overlay.model.confirm != nil)
     state.endLive(notify: false)
+}
+
+// MARK: - Hands-free listening
+
+@MainActor @Test func aTapKeepsListeningAndTheNextTapEndsIt() {
+    let mic = FakeMic()
+    let state = watchState(mic, speech: "whisper:small")
+    var now: TimeInterval = 10
+    state.audioClock = { now }
+
+    state.talkDown()
+    now += 0.1
+    state.talkUp()
+    #expect(state.listening && state.handsFree && mic.stops == 0)
+    now += 5
+    state.talkDown()
+    #expect(!state.listening && !state.handsFree && mic.stops == 1)
+    now += 0.1
+    state.talkUp()
+    #expect(!state.listening && mic.starts == 1 && mic.stops == 1)
+}
+
+@MainActor @Test func aHoldEndsOnReleaseAndCloudSpeechNeverStaysOpen() {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    var now: TimeInterval = 10
+    state.audioClock = { now }
+
+    state.talkDown()
+    now += 0.1
+    state.talkUp()
+    #expect(!state.listening && !state.handsFree)
+
+    let local = watchState(mic, speech: "whisper:small")
+    local.audioClock = { now }
+    local.talkDown()
+    now += 1
+    local.talkUp()
+    #expect(!local.listening && !local.handsFree)
+}
+
+@MainActor @Test func handsFreeEndsWhenQuietForLongButNotWhileWorking() {
+    let mic = FakeMic()
+    let state = watchState(mic, speech: "whisper:small")
+    var now: TimeInterval = 10
+    state.audioClock = { now }
+    state.toggleListening()
+    #expect(state.handsFree)
+
+    func quiet(_ s: TimeInterval) { now += s; mic.emit(); state.checkMicrophoneAudio() }
+    state.label = .working
+    quiet(200)
+    #expect(state.listening)
+    state.label = .listening
+    quiet(1)
+    #expect(!state.listening && !state.handsFree && mic.stops == 1)
+    #expect(state.overlay.model.labelText == AppState.handsFreeEnded)
+}
+
+@MainActor @Test func stoppingEverythingClosesTheMicrophone() {
+    let mic = FakeMic()
+    let state = watchState(mic, speech: "whisper:small")
+    state.wire(state.session!)
+    state.toggleListening()
+    state.stop()
+    #expect(!state.listening && !state.handsFree && mic.stops == 1)
+}
+
+@MainActor @Test func talkingDuringATaskKeepsItsConfirmationOpen() {
+    let state = watchState(FakeMic())
+    var answers: [Bool] = []
+    state.overlay.model.onConfirm = { answers.append($1) }
+    state.label = .waiting
+    state.overlay.model.requestConfirm(id: "c", summary: "Send", countdown: 10)
+    state.startListening()
+    state.stopListening()
+    #expect(answers.isEmpty && state.overlay.model.confirm != nil)
 }

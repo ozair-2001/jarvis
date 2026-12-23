@@ -21,7 +21,15 @@ from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
-from ..audio.utterance import clean_transcript, heard_speech, is_stop
+from ..audio.utterance import (
+    clean_transcript,
+    heard_speech,
+    is_no,
+    is_noise_phrase,
+    is_stop,
+    is_yes,
+    phrase_ready,
+)
 from ..brain import BrainConfig
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
@@ -249,6 +257,12 @@ LIVE_TOOL_STOP_WAIT_S = 2.0
 # Longest push to talk transcribed (24 kHz PCM16 in the buffer); also DeepSeek's cap.
 MAX_TALK_S = 120
 
+# Acting while the user talks (cfg.act_while_speaking).
+FRAGMENT_WAIT_S = 2.5  # quiet after an unfinished phrase before it is used as it is
+MIN_PHRASE_MS = 120  # less voice than this is a click or a cough, not a word
+WORDS_WAIT_S = 20.0  # the longest a hard-to-undo step waits for the user to finish talking
+IDLE_AUDIO_S = 10  # silence kept before anyone speaks; beyond it only the last second
+
 
 class Session:
     def __init__(self, cfg, ws=None, task_ids=None):
@@ -305,8 +319,21 @@ class Session:
         self.transcription = None
         # Transcribes push to talk in the pause before the keys are released
         # (audio/early.py); one per recording, handed to listen() at the end.
-        # It only transcribes: nothing is planned or run before the release.
+        # It only transcribes; cut_phrase decides whether a phrase is acted on
+        # before the release.
         self.early = None
+        # Acting while the user talks: each phrase that ended in a pause waits
+        # here as (EarlyTranscriber, pcm), a plain string for one already
+        # transcribed, None for the end of the recording,
+        # and `hearing` turns them into requests in order (hear_phrases).
+        self.phrases: deque = deque()
+        self.hearing = None
+        self.phrased = False  # this recording already gave a phrase
+        self.fragment = ""  # an unfinished phrase waiting for the rest
+        self.flushing = None  # uses the fragment as it is after FRAGMENT_WAIT_S
+        self.follow_up = None  # starts what was said as a task was ending
+        self.asking = None  # the confirm_id the user has not answered yet
+        self.deadline = None  # the running task's asyncio.timeout
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
@@ -611,6 +638,132 @@ class Session:
             except Exception:
                 return  # a bad setting or STT: transcribe at release as before
         self.early.feed(payload, self.audio)
+        if not self.cfg.act_while_speaking:
+            return
+        if self.early.phrase_over(self.cfg.phrase_pause_ms):
+            self.cut_phrase()
+        elif not self.early.heard and len(self.audio) > 48000 * IDLE_AUDIO_S:
+            del self.audio[:-48000]  # an open microphone in a quiet room
+
+    # ------------------------------------------------- acting while they talk
+    def cut_phrase(self):
+        """A pause ended a phrase and the recording goes on: use the phrase now."""
+        early, pcm = self.early, bytes(self.audio)
+        self.audio.clear()
+        self.early = EarlyTranscriber(early.stt, 24000, noise_db=early.noise_db)
+        if early.voiced_ms < MIN_PHRASE_MS:
+            early.cancel()
+            return
+        self.phrased = True
+        self.queue_phrase((early, pcm))
+
+    def queue_phrase(self, *items):
+        self.phrases.extend(items)
+        if self.hearing is None or self.hearing.done():
+            self.hearing = asyncio.create_task(self.hear_phrases())
+
+    async def hear_phrases(self):
+        while self.phrases:
+            item = self.phrases[0]
+            try:
+                if item is None:
+                    await self.end_of_talk()
+                    continue
+                if isinstance(item, str):
+                    await self.use_words(item)
+                    continue
+                early, pcm = item
+                text = await early.take()
+                if text is None:
+                    text = await self.transcribe(pcm)
+                text = clean_transcript(text)
+                if text and not is_noise_phrase(text):
+                    await self.heard_phrase(text)
+            except Exception as exc:
+                await self.audio_error(_transcription_error(self.cfg.stt, exc), f"{type(exc).__name__}: {exc}"[:300])
+            finally:
+                if self.phrases and self.phrases[0] is item:
+                    self.phrases.popleft()
+
+    async def end_of_talk(self):
+        """The talk keys were released after at least one phrase."""
+        text, self.fragment = self.fragment, ""
+        if text:
+            await self.use_words(text)
+        else:
+            # The app shows Thinking from the release on: say how things are.
+            await self.emit("computer.label.updated", label=self.status)
+
+    async def heard_phrase(self, text):
+        if is_stop(text):
+            self.fragment = ""
+            await self.stop()
+            return
+        if self.asking and (is_yes(text) or is_no(text)):
+            # Sending, paying and deleting are approved with a click, never by
+            # a voice the microphone may have picked up. A no is taken.
+            if is_no(text):
+                self.resolve(self.asking, False)
+            return
+        text = f"{self.fragment} {text}".strip()
+        if phrase_ready(text) or instant.match(text, platform=self.platform) is not None:
+            self.fragment = ""
+            await self.use_words(text)
+            return
+        self.fragment = text
+        if self.flushing is not None:
+            self.flushing.cancel()
+        self.flushing = asyncio.create_task(self.flush_fragment())
+
+    async def flush_fragment(self):
+        await asyncio.sleep(FRAGMENT_WAIT_S)
+        if self.phrases or (self.early is not None and self.early.heard):
+            return  # they went on: the next phrase carries it
+        text, self.fragment = self.fragment, ""
+        if text:
+            self.queue_phrase(text)  # used in order, by the one task that uses words
+
+    async def use_words(self, text):
+        """take_words, with every failure said to the user."""
+        try:
+            await self.take_words(text)
+        except MissingKey as exc:
+            self.last_error = str(exc)
+            await self.emit("error", code="missing_key", message=str(exc))
+        except Exception as exc:
+            await self.audio_error("Speech recognized. Task did not start.", f"{type(exc).__name__}: {exc}"[:300])
+
+    async def take_words(self, text, after=None):
+        """Spoken words that are not a stop: the running task takes them as an
+        addition or a correction, otherwise they start a task. `after`: the
+        (request, result) of the task that was ending while they were said."""
+        if self.guard_tripped():
+            return
+        while self.job is not None and not self.job.done() and self.planning is None:
+            await asyncio.sleep(0.02)  # starting, ending, or an instant command
+        if self.planning is not None and not self.stopping:
+            self.planning.steer(text)
+            if self.deadline is not None and not self.deadline.expired():
+                self.deadline.reschedule(asyncio.get_running_loop().time() + self.cfg.max_seconds)
+            if self.asking:
+                self.resolve(self.asking, False)  # withdrawn: what they said comes first
+            return
+        await (self.start(text, user=True, after=after) if after else self.start(text, user=True))
+
+    def mid_request(self) -> bool:
+        """The user is talking, or what they just said is not used yet."""
+        if not self.cfg.act_while_speaking:
+            return False
+        return (
+            bool(self.phrases or self.fragment)
+            or (self.early is not None and self.early.heard)
+            or (self.transcription is not None and not self.transcription.done())
+        )
+
+    async def wait_for_words(self, brain):
+        until = time.monotonic() + WORDS_WAIT_S
+        while self.mid_request() and not brain._stopping() and time.monotonic() < until:
+            await asyncio.sleep(0.03)
 
     async def transcribe(self, pcm: bytes) -> str:
         """The configured speech-to-text. When it cannot transcribe (no key,
@@ -667,7 +820,10 @@ class Session:
                 await self.stop()
                 return
             if not self.guard_tripped():
-                await self.start(text, user=True)  # spoken by the user
+                if self.cfg.act_while_speaking:
+                    await self.take_words(text)
+                else:
+                    await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
             await self.audio_error(
                 _fit(
@@ -773,6 +929,20 @@ class Session:
                 if self.transcription and not self.transcription.done():
                     self.drop_audio()  # never prepend it to the next utterance
                     await self.emit("error", code="audio_busy", message="Still transcribing, try again")
+                    return
+                if self.phrased:
+                    # Part of it is already being done: only the rest is new.
+                    self.phrased = False
+                    self.request_pointer = _point(d.get("pointer"))
+                    early, self.early = self.early, None
+                    pcm = bytes(self.audio)
+                    self.audio.clear()
+                    if early is not None and early.heard and early.voiced_ms >= MIN_PHRASE_MS:
+                        self.queue_phrase((early, pcm), None)
+                    else:
+                        if early is not None:
+                            early.cancel()
+                        self.queue_phrase(None)
                     return
                 if not self.audio:
                     await self.emit("error", code="audio_empty", message="No audio: hold the talk keys")
@@ -1086,7 +1256,7 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
+    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False, after=None):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
@@ -1126,6 +1296,11 @@ class Session:
         except Exception:
             self.mode = previous
             raise
+        if after is not None and not self.memory:  # with Memory on, the history has it
+            hint = history_hint([(*after, True)])
+            b.hints.append(hint)
+            b.private_hints.append(hint)
+        b.steerable = bool(self.cfg.act_while_speaking)
         t = self.tasks.activate(key) if key else self.tasks.add(text, activate=True)
         if self.telemetry:
             self.telemetry.event("task_start", task_id=t.id, mode=self.mode)
@@ -1219,10 +1394,11 @@ class Session:
 
     async def plan(self, b, t, routine=None):
         candidate = None
+        outcome = ""
         try:
             await self.publish_tasks()
             await self.label("Thinking")
-            async with asyncio.timeout(self.cfg.max_seconds):
+            async with asyncio.timeout(self.cfg.max_seconds) as self.deadline:
                 await self.fresh(allow_held=True)
                 self.planning = b
                 try:
@@ -1234,7 +1410,11 @@ class Session:
                             if self.guard_tripped() or self.stopping:
                                 raise ValueError("capture stopped")
                             hint = routines.handoff(b, routine)
+                            said = b.unheard
                             b = self.planning = self.brain(planning=True)
+                            b.steerable = bool(self.cfg.act_while_speaking)
+                            for words in said:
+                                b.steer(words)
                             b.hints.append(hint)
                             b.private_hints.append(hint)
                             result = await b.run(routine.request)
@@ -1291,6 +1471,15 @@ class Session:
         self.current = None
         await self.publish_tasks(t.id, candidate)
         await self.label("Listening")
+        if b.unheard:
+            # Said just as the task was ending: do it next.
+            self.follow_up = asyncio.create_task(self.use_follow_up(" ".join(b.unheard), (t.title[:300], outcome)))
+
+    async def use_follow_up(self, text, after):
+        try:
+            await self.take_words(text, after=after)
+        except Exception as exc:
+            await self.audio_error("Heard you. Task did not start.", f"{type(exc).__name__}: {exc}"[:300])
 
     async def task_crashed(self, t, exc: Exception) -> None:
         """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
@@ -1641,12 +1830,16 @@ class Session:
             tools = []
             self.drop_audio()
             self.audio_overflow = False
+            for early in (item[0] for item in self.phrases if isinstance(item, tuple)):
+                early.cancel()
+            self.phrases.clear()
+            self.fragment = ""
             if self.live is not None:
                 # Live act/draw/delegate tools, not the one calling stop (the
                 # Live `task stop` tool runs this and must finish it).
                 tools = self.live.cancel_tools()
             self.fresh_after = self.clock.now()
-            for job in (self.transcription, self.job):
+            for job in (self.hearing, self.flushing, self.follow_up, self.transcription, self.job):
                 if job and not job.done() and job != asyncio.current_task():
                     job.cancel()
                     cancelled.append(job)

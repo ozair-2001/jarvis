@@ -92,6 +92,7 @@ class EarlyTranscriber:
     noise_db: float = -60.0
     stats: EarlyStats = field(default_factory=EarlyStats)
     _heard: bool = False
+    _voiced: int = 0  # samples of voice so far
     _silent: int = 0  # samples of quiet since the last voiced window
     _snap_len: int | None = None  # bytes of the recording the running transcription covers
     _valid: bool = False  # only quiet audio arrived after the snapshot
@@ -129,6 +130,7 @@ class EarlyTranscriber:
                 continue
             if level == "voice":
                 self._heard = True
+                self._voiced += step // 2
             self._silent = 0
             if self._snap_len is not None and self._valid:
                 # They went on talking, maybe softly: the early transcript is
@@ -142,6 +144,19 @@ class EarlyTranscriber:
             and (self._task is None or self._task.done())
         ):
             self._start(audio() if callable(audio) else bytes(audio))
+
+    @property
+    def heard(self) -> bool:
+        """Someone has spoken in this recording."""
+        return self._heard
+
+    @property
+    def voiced_ms(self) -> float:
+        return self._voiced * 1000 / self.rate
+
+    def phrase_over(self, pause_ms: int) -> bool:
+        """They spoke and have been quiet for `pause_ms`: the phrase is whole."""
+        return self._heard and self._silent * 1000 >= pause_ms * self.rate
 
     def _start(self, pcm: bytes) -> None:
         try:

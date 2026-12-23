@@ -477,6 +477,14 @@ class Brain:
         # when this changes while it types (Executor.user_event_count).
         self.takeovers = 0
         self.task_from_partial = False
+        # What the user said while this task ran (`steer`), not yet planned on.
+        # `steerable`: the session may call steer, so a model call that has not
+        # answered yet is dropped when they speak.
+        self.steerable = False
+        self.unheard: list[str] = []
+        self._spoken = asyncio.Event()
+        self._base_turns = self.cfg.max_turns
+        self._run_started = 0.0
         self._done_summary: str | None = None
         self._last_dispatch_t: float | None = None
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
@@ -561,6 +569,68 @@ class Brain:
                 self._log("refocus", line="", result="pending_cleared", reason=reason)
         self.interrupted.set()
         self._log("interrupt", reason=reason)
+
+    def steer(self, text: str) -> None:
+        """The user said more while the task runs: an addition or a correction.
+        A line already sent finishes and keeps its acknowledgement; the lines
+        after it and the model call in progress are dropped, and the next turn
+        plans on the new screen with these words."""
+        self.unheard.append(" ".join(text.split()))
+        self.cfg.max_turns += self._base_turns  # more to do: a fresh allowance
+        self._run_started = self.clock.now()
+        self._spoken.set()
+        self.interrupt("spoken")
+
+    def _take_spoken(self) -> None:
+        said, self.unheard = " ".join(self.unheard), []
+        self._spoken.clear()
+        self._done_summary = None
+        self._repeat_streak, self._prev_actions = 0, []
+        # One line: the safety gate reads the request from the Task line.
+        self.task = f"{self.task} | then the user said: {said}"
+        self.feedback.append(
+            f"While you were working the user said: {said!r}. This is their newest wish and wins over anything "
+            "earlier: it may add a step, correct one or call one off. The confirmed commands have already run, so "
+            "do not repeat them; undo one only if the user's words ask for it. Look at the new screenshot and go on."
+        )
+        self._log("steered", words=len(said.split()))
+
+    async def _until_spoken(self, stream):
+        """`stream`, ended early (with one empty chunk) when the user speaks.
+        One task reads the whole stream: some providers hold a cancel scope
+        across chunks and break when each chunk is read by another task."""
+        end = object()
+        chunks: asyncio.Queue = asyncio.Queue()
+
+        async def pump():
+            try:
+                async for chunk in stream:
+                    chunks.put_nowait((chunk, None))
+                chunks.put_nowait((end, None))
+            except Exception as exc:
+                chunks.put_nowait((end, exc))
+
+        reader = asyncio.create_task(pump())
+        spoken = asyncio.create_task(self._spoken.wait())
+        getter = None
+        try:
+            while True:
+                getter = asyncio.create_task(chunks.get())
+                await asyncio.wait({getter, spoken}, return_when=asyncio.FIRST_COMPLETED)
+                if spoken.done():
+                    yield ""  # the caller sees the interrupt and stops
+                    return
+                chunk, exc = getter.result()
+                if exc is not None:
+                    raise exc
+                if chunk is end:
+                    return
+                yield chunk
+        finally:
+            tasks = [t for t in (reader, spoken, getter) if t is not None]
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def add_utterance(self, text: str) -> None:
         """Final transcript. If the task started from a partial, upgrade it."""
@@ -1396,6 +1466,11 @@ class Brain:
             )
         else:
             verdict = await self._finalize(cmd, await assessment)
+        if verdict.action == "deny" and self.unheard:
+            # They spoke instead of answering: the question is withdrawn, not
+            # declined, and the next turn plans on what they said.
+            self._skip_stopped(cmd, timing, held)
+            return
         timing.extra["verdict"] = verdict.action
         if verdict.fast:
             timing.extra["risk_backend"] = verdict.backend
@@ -1838,6 +1913,7 @@ class Brain:
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
         stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+        chunks = self._until_spoken(stream) if self.steerable else stream
         line_start: float | None = None
         stopped = False
         text_parts: list[str] = []
@@ -1895,7 +1971,7 @@ class Brain:
 
         guard = StreamGuard()
         try:
-            async for raw_chunk in stream:
+            async for raw_chunk in chunks:
                 now = self.clock.now()
                 if self.killswitch.stopped or self.interrupted.is_set():
                     stopped = True
@@ -1967,6 +2043,8 @@ class Brain:
         finally:
             if replan_task:
                 replan_task.cancel()
+            if chunks is not stream:
+                await chunks.aclose()  # its reader lets go of the stream first
             aclose = getattr(stream, "aclose", None)
             if stopped and aclose:
                 try:
@@ -1996,7 +2074,7 @@ class Brain:
                 f"The {len(skipped)} line(s) after the rejected line did not run: {shown}. "
                 "Look at the new screenshot and plan from there."
             )
-        if n_cmds == 0 and not cut and not skipped:
+        if n_cmds == 0 and not cut and not skipped and not self.unheard:
             self.feedback.append("Your last reply had no valid command lines. Reply with commands only.")
             if parser.prose:
                 self.print(f"model prose (ignored): {parser.prose[-1][:160]!r}")
@@ -2325,7 +2403,7 @@ class Brain:
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
-        start = self.clock.now()
+        self._run_started = self.clock.now()
         if self.tasks.active() is None:
             if self.note_task_id is None:
                 self.tasks.add(task, activate=True)
@@ -2349,7 +2427,7 @@ class Brain:
                 result.status = "stopped"
                 result.summary = self.killswitch.reason or "stopped"
                 break
-            if self.clock.now() - start > self.cfg.max_seconds:
+            if self.clock.now() - self._run_started > self.cfg.max_seconds:
                 result.status = "timeout"
                 break
             if self.interrupted.is_set():
@@ -2361,7 +2439,10 @@ class Brain:
                 while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
                     await asyncio.sleep(0.1)
                 self.interrupted.clear()
-                self.feedback.append("The user interrupted; re-check the screen before acting.")
+                if self.unheard:
+                    self._take_spoken()
+                else:
+                    self.feedback.append("The user interrupted; re-check the screen before acting.")
             if (why := await self._wait_frames()) is not None:
                 result.status, result.error = "error", f"the app stopped sending the screen: {why}"
                 self.print(f"stopped: {result.error}")
@@ -2400,7 +2481,7 @@ class Brain:
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     raise
-                if p is not None and p >= self.cfg.early_done_threshold:
+                if p is not None and p >= self.cfg.early_done_threshold and not self.unheard:
                     turn_task.cancel()
                     await asyncio.gather(turn_task, return_exceptions=True)
                     self._hold = None
@@ -2467,6 +2548,9 @@ class Brain:
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
+            if self.unheard:
+                await self._settle()
+                continue  # plan on what they just said, whatever this turn concluded
             if self.cfg.guide and self._showed and (self._done_summary is not None or not self._inspected):
                 # Answered (or nothing more to look at): the user acts next.
                 # Nothing changed on screen, so there is nothing to verify.

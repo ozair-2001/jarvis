@@ -61,6 +61,11 @@ public final class UserInputTap {
         didSet { arbiter.apply(tolerance) }
     }
 
+    /// The talk shortcut: pressing it speaks to a running task instead of stopping it.
+    public var talk: Shortcut? {
+        didSet { arbiter.talk = talk }
+    }
+
     /// Feed one event through the arbiter (also used by tests).
     @discardableResult
     public func handle(_ input: ObservedInput) -> InputArbiter.Decision {

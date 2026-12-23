@@ -28,6 +28,19 @@ Settings (`~/.freefall/config.toml` or `~/Library/Application Support/Freefall/c
 - `claude_bin = "/absolute/path/to/claude"` if it is not in a usual install folder.
 - `claude_effort = "low"` (default) | `medium` | `high` | `xhigh` | `max` | `""`.
 
+## Talking while it works
+
+With on-device speech (Settings > Voice), Jarvis acts on each phrase as you say it:
+
+- **Hold** the talk shortcut and speak. After a 0.7 second pause it starts on that phrase while you go on.
+- **Tap** the shortcut to keep listening without holding it; tap again to stop. It also stops after 2 quiet minutes.
+- Speak during a task to add a step or correct it. The step in progress finishes; the ones after it are planned again.
+- Steps that are hard to undo (Return, delete, close, anything that asks first) wait until you stop talking, 20 seconds
+  at most. Saying "no" declines a question; saying "yes" never approves one, only a click does.
+
+Each phrase can cost an extra planner turn. Turn it off with `act_while_speaking = false`; change the pause with
+`phrase_pause_ms = 700`. With cloud speech nothing starts before you let go, as before.
+
 ## Things to know
 
 - **Terms.** Anthropic's [legal and compliance page](https://code.claude.com/docs/en/legal-and-compliance)

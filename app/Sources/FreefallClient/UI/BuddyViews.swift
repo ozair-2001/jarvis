@@ -49,13 +49,15 @@ struct BuddyGlyph: View {
 public struct BuddyView: View {
     public let state: BuddyState
     public var micLevel: Double = 0
+    public var micOpen = false
     public var time: Double = 0
     public var breath: Double = 0
     public var burst: Double? = nil  // seconds since a done burst started
 
-    public init(state: BuddyState, micLevel: Double = 0, time: Double = 0, breath: Double = 0, burst: Double? = nil) {
+    public init(state: BuddyState, micLevel: Double = 0, micOpen: Bool = false, time: Double = 0, breath: Double = 0, burst: Double? = nil) {
         self.state = state
         self.micLevel = micLevel
+        self.micOpen = micOpen
         self.time = time
         self.breath = breath
         self.burst = burst
@@ -73,7 +75,7 @@ public struct BuddyView: View {
     public var body: some View {
         let reduce = Theme.Motion.reduce
         ZStack {
-            if state == .listening {
+            if state == .listening || micOpen {
                 let lv = micLevel
                 Circle().stroke(JarvisCore.cyan, lineWidth: 1.6)
                     .frame(width: 22, height: 22)

@@ -107,6 +107,8 @@ public struct SessionEvents {
     public var liveState: (LiveState) -> Void = { _ in }
     public var liveTranscript: (LiveTranscript) -> Void = { _ in }
     public var liveActivity: (LiveActivity) -> Void = { _ in }
+    /// The user stopped everything (Esc twice, the stop shortcut, Stop).
+    public var stoppedByUser: () -> Void = {}
     public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
     /// A point or ink line was shown on the overlay.
     public var guide: (GuideMark) -> Void = { _ in }
@@ -139,6 +141,8 @@ public final class ClientSession {
     }
     var capturer: ScreenCapturer?
     var tap: UserInputTap?
+    /// The app's talk shortcut (nil: none, e.g. freefall-client).
+    public var talkShortcut: Shortcut? { didSet { tap?.talk = talkShortcut } }
     var history: FrameHistory
     var frames: [UInt32: Mapping] = [:]
     var latest: Mapping?
@@ -287,6 +291,7 @@ public final class ClientSession {
         if config.inputTap || config.mode == .drive {
             let t = UserInputTap(clock: clock)
             t.tolerance = config.takeoverTolerance
+            t.talk = talkShortcut
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
             t.onDecision = { [weak self] d, _ in
                 DispatchQueue.main.async { self?.userInput(d) }
@@ -1042,7 +1047,8 @@ public final class ClientSession {
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
     func say(_ text: String) {
         overlay?.model.say(text)
-        if live == nil, !stopped { speaker?.speak(text) }
+        // Never into an open microphone: Jarvis would hear itself as the user.
+        if live == nil, !stopped, !(microphoneOpen?() ?? false) { speaker?.speak(text) }
         events.say(text)
     }
 
@@ -1353,12 +1359,14 @@ public final class ClientSession {
             halt(nack: .escape)
             stopped = true
             overlay?.model.set(state: .paused, text: "Stopped")
+            events.stoppedByUser()
         }
     }
 
     public func userStop() {
         stopped = true
         halt(nack: .escape)
+        events.stoppedByUser()
     }
 
     /// Cancel pending work, release held input, tell the brain.

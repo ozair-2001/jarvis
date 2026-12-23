@@ -102,6 +102,10 @@ public struct InputArbiter: Sendable {
     /// window to the newest one before motion counts; 0 = any distance.
     /// Without locations on the events the count alone decides.
     public var minTravel = 0.0
+    /// The talk shortcut. Its keys are for speaking to a running task, never a
+    /// takeover: pressing or letting go of its modifiers, and its key while
+    /// exactly those modifiers are down. Any other key with them still is one.
+    public var talk: Shortcut?
     private var moves: [(time: Double, x: Double?, y: Double?)] = []
     public private(set) var lastUserInput: Double?
     /// Modifier state from the last untagged `flagsChanged` event that
@@ -128,8 +132,9 @@ public struct InputArbiter: Sendable {
         if e.kind == .flagsChanged, let f = e.flags {
             let unchanged = f == lastFlags
             lastFlags = f
-            if unchanged { return .ignore }
+            if unchanged || isTalk(modifiers: f) { return .ignore }
         }
+        if e.kind == .keyDown, let talk, e.keyCode == talk.keyCode, Self.chord(lastFlags) == talk.flagBits { return .ignore }
         if e.kind == .keyDown, e.keyCode == Keys.escapeKeyCode {
             lastUserInput = e.time
             if killSwitch.onEscape(at: e.time) { return .killAll }
@@ -150,6 +155,14 @@ public struct InputArbiter: Sendable {
         case .keyUp, .mouseUp:
             return .ignore
         }
+    }
+
+    /// Caps lock and fn left out: neither is part of a shortcut.
+    private static func chord(_ flags: UInt64) -> UInt64 { flags & 0x001E_0000 }
+
+    private func isTalk(modifiers f: UInt64) -> Bool {
+        guard let talk else { return false }
+        return Self.chord(f) & ~talk.flagBits == 0
     }
 
     public func idleFor(now: Double) -> Double { lastUserInput.map { now - $0 } ?? .infinity }
