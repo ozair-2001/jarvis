@@ -400,13 +400,18 @@ struct SettingsView: View {
                 }
                 Picker("Voice engine", selection: $state.voiceEngine) {
                     Text("On this Mac").tag(SpeechSettings.Engine.system)
+                    if state.voiceEngine == .natural || NaturalSpeech.Install.found != nil {
+                        Text("Natural Irish voice (on this Mac)").tag(SpeechSettings.Engine.natural)
+                    }
                     Text("OpenAI (cloud)").tag(SpeechSettings.Engine.openai)
                 }
                 .disabled(!state.voiceOn)
                 .onChange(of: state.voiceEngine) { _, _ in state.voiceName = "" }
                 Picker("Voice", selection: $state.voiceName) {
-                    Text("Default").tag("")
-                    if state.voiceEngine == .system {
+                    Text(state.voiceEngine == .natural ? NaturalSpeech.voiceName : "Default").tag("")
+                    if state.voiceEngine == .natural {
+                        EmptyView()  // one voice
+                    } else if state.voiceEngine == .system {
                         ForEach(SystemSpeech.voices, id: \.id) { v in Text(v.name).tag(v.id) }
                     } else {
                         ForEach(SpeechSettings.cloudVoices, id: \.self) { Text($0.capitalized).tag($0) }
@@ -427,7 +432,7 @@ struct SettingsView: View {
                         .accessibilityHint("Speaks one sample line in the chosen voice. No microphone needed.")
                 }
                 .disabled(!state.voiceOn)
-                Text(state.voiceEngine == .system
+                Text(state.voiceEngine != .openai
                      ? "Spoken on this Mac: no key, nothing leaves your computer. The talk keys or Esc stop it at once."
                      : (KeychainStore.has(account: "OPENAI_API_KEY")
                         ? "Each reply's text goes to OpenAI with your OpenAI key and plays as it streams. The talk keys or Esc stop it at once."

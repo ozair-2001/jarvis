@@ -200,11 +200,13 @@ extension String {
 public final class VoicePlayer {
     let engine = AVAudioEngine()
     let node = AVAudioPlayerNode()
-    let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24_000, channels: 1, interleaved: false)!
+    let format: AVAudioFormat
     var started = false
     public var onLevel: ((Double) -> Void)?
 
-    public init() {}
+    public init(sampleRate: Double = 24_000) {
+        format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)!
+    }
 
     public func play(_ pcm: Data) {
         let n = pcm.count / 2
@@ -221,6 +223,11 @@ public final class VoicePlayer {
             do { try engine.start() } catch { return }
             node.play()
             started = true
+        } else if !engine.isRunning {
+            // Earphones came or went: macOS stopped the engine.
+            engine.connect(node, to: engine.mainMixerNode, format: format)
+            do { try engine.start() } catch { return }
+            node.play()
         }
         node.scheduleBuffer(buf)
     }
