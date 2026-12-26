@@ -28,7 +28,11 @@ def main(model: str) -> None:
         request = json.loads(line)
         speed = min(2.0, max(0.5, float(request.get("speed", 1.0))))
         try:
-            config = SynthesisConfig(length_scale=voice.config.length_scale / speed, sentence_silence=0.15)
+            # Livelier than the voice's own settings (0.5, 0.333): the length of
+            # each sound varies more, the way it does when a person talks.
+            config = SynthesisConfig(
+                length_scale=voice.config.length_scale / speed, noise_scale=0.667, noise_w_scale=0.8, sentence_silence=0.25
+            )
             for chunk in voice.synthesize(request["text"], config):
                 frame(request["id"], chunk.audio_int16_bytes)
         except Exception as exc:  # one unreadable line must not end the voice
