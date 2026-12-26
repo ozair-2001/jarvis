@@ -1,14 +1,14 @@
 import Foundation
 
-/// Spoken replies in a natural Irish voice, "Jenny (Dioco)": a Piper model run
-/// by a small helper on this Mac (app/Resources/natural_voice.py). No key, no
-/// network. scripts/install_natural_voice.sh puts it in place; without it, or
+/// Spoken replies in a natural Irish voice, "Jenny (Dioco)": Chatterbox Turbo
+/// run by a small helper on this Mac (app/Resources/natural_voice.py). No key,
+/// no network. A sentence takes one or two seconds to begin. scripts/install_natural_voice.sh puts it in place; without it, or
 /// when it fails, the Mac's own Irish voice speaks.
 public final class NaturalSpeech: SpeechEngine {
     public let name = "natural"
     /// The licence asks that the voice is called this.
     public static let voiceName = "Jenny (Dioco)"
-    static let sampleRate = 22_050.0
+    static let sampleRate = 24_000.0
     /// Starting the player and wireless earphones add to the room's echo.
     static let tailSeconds: TimeInterval = 0.8
     static let macVoice = "com.apple.voice.super-compact.en-IE.Moira"
@@ -25,11 +25,11 @@ public final class NaturalSpeech: SpeechEngine {
         /// The installed voice, or nil.
         public static var found: Install? {
             let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("Freefall/natural-voice")
+                .appendingPathComponent("Freefall/irish-voice")
             let i = Install(python: dir.appendingPathComponent("venv/bin/python").path,
                             script: dir.appendingPathComponent("natural_voice.py").path,
-                            model: dir.appendingPathComponent("en_GB-jenny_dioco-medium.onnx").path)
-            let all = [i.python, i.script, i.model, i.model + ".json"]
+                            model: dir.appendingPathComponent("model").path)
+            let all = [i.python, i.script, i.model + "/model.safetensors", i.model + "/conds.safetensors"]
             return all.allSatisfy { FileManager.default.fileExists(atPath: $0) } ? i : nil
         }
     }
@@ -40,6 +40,7 @@ public final class NaturalSpeech: SpeechEngine {
     private let player = DispatchQueue(label: "freefall.natural-voice.player")
     private let writer = DispatchQueue(label: "freefall.natural-voice.writer")
     private let lock = NSLock()
+    private let clock: @Sendable () -> TimeInterval
     private var speed: Double
     private var nextID: UInt32 = 1
     private var firstWanted: UInt32 = 1  // earlier lines were stopped
@@ -49,7 +50,7 @@ public final class NaturalSpeech: SpeechEngine {
     private var process: Process?
     private var input: FileHandle?
 
-    /// One helper for the app: it takes a second to load and 340 MB, so a
+    /// One helper for the app: it takes three seconds to load and 600 MB, so a
     /// changed speed or a new session keeps it. Weak: another voice ends it.
     private static weak var shared: NaturalSpeech?
 
@@ -66,7 +67,9 @@ public final class NaturalSpeech: SpeechEngine {
         return s
     }
 
-    init(install: Install, rate: Double = 0.5, sink: PCMSink, fallback: SpeechEngine?) {
+    init(install: Install, rate: Double = 0.5, sink: PCMSink, fallback: SpeechEngine?,
+         clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.clock = clock
         self.sink = sink
         self.fallback = fallback
         speed = Self.speed(rate)
@@ -84,8 +87,13 @@ public final class NaturalSpeech: SpeechEngine {
     func setRate(_ rate: Double) { lock.withLock { speed = Self.speed(rate) } }
 
     public var audible: Bool? {
-        let now = ProcessInfo.processInfo.systemUptime
-        return lock.withLock { !pending.isEmpty || now < playsUntil + Self.tailSeconds } || fallback?.audible == true
+        let now = clock()
+        return lock.withLock { now < playsUntil + Self.tailSeconds } || fallback?.audible == true
+    }
+
+    public var preparing: Bool {
+        let now = clock()
+        return lock.withLock { !pending.isEmpty && now >= playsUntil + Self.tailSeconds }
     }
 
     public func speak(_ text: String) {
@@ -109,7 +117,7 @@ public final class NaturalSpeech: SpeechEngine {
         lock.withLock {
             firstWanted = nextID
             pending.removeAll()
-            playsUntil = min(playsUntil, ProcessInfo.processInfo.systemUptime)
+            playsUntil = min(playsUntil, clock())
         }
         player.async { [sink] in sink.flush() }
         fallback?.stop()
@@ -166,7 +174,7 @@ public final class NaturalSpeech: SpeechEngine {
     private func received(_ id: Int, _ pcm: Data) {
         guard id > 0 else { return }  // loaded
         if pcm.isEmpty {
-            // After its sound was handed over, so it never looks silent in between.
+            // After its sound was handed over, so it never looks finished in between.
             player.async { [weak self] in
                 guard let self else { return }
                 self.lock.withLock { self.pending.removeAll { $0.id == UInt32(id) } }
@@ -177,7 +185,7 @@ public final class NaturalSpeech: SpeechEngine {
             guard let self else { return }
             let wanted = self.lock.withLock {
                 guard id >= Int(self.firstWanted) else { return false }
-                let now = ProcessInfo.processInfo.systemUptime
+                let now = self.clock()
                 self.playsUntil = max(now, self.playsUntil) + Double(pcm.count / 2) / Self.sampleRate
                 return true
             }

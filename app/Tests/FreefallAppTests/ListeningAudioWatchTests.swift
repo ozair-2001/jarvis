@@ -428,6 +428,7 @@ private func runOverlayErrorReset(_ state: AppState) {
 private final class FakeVoice: SpeechEngine {
     let name = "fake"
     var audible: Bool? = false
+    var preparing = false
     var stops = 0
     func speak(_ text: String) {}
     func stop() { stops += 1 }
@@ -460,6 +461,14 @@ private final class FakeVoice: SpeechEngine {
     #expect(!state.maySpeakWhileListening, "the user is talking")
     now += 1.1
     #expect(state.maySpeakWhileListening)
+
+    let calm = voice.stops
+    voice.preparing = true
+    mic.onLevel?(0.1)
+    mic.onLevel?(0.6)
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+    #expect(voice.stops == calm + 1, "they spoke before the answer began: it is called off")
+    voice.preparing = false
 
     let before = voice.stops
     state.talkDown()

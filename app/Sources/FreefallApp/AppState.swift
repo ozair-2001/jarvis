@@ -1220,7 +1220,11 @@ final class AppState: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.audioGeneration == gen else { return }
                 let own = !self.live && self.session?.speaker?.audible == true
-                if !own, lv >= Self.voiceLevel { self.lastVoice = self.audioClock() }
+                if !own, lv >= Self.voiceLevel {
+                    self.lastVoice = self.audioClock()
+                    // They began before the answer did: it stays on screen only.
+                    if self.handsFree, self.session?.speaker?.preparing == true { self.session?.stopSpeaking() }
+                }
                 self.overlay.model.setMicLevel(own ? 0 : lv)
             }
         }

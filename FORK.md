@@ -48,7 +48,8 @@ Mac's own: free, offline, no key. While you hold the talk shortcut it stays sile
 while you talk, and does not listen while it speaks: to cut it off, press the talk shortcut or Esc, not your voice.
 
 For a natural Irish voice, run `scripts/install_natural_voice.sh`, then pick **Natural Irish voice** under Voice engine.
-It is [Jenny (Dioco)](https://github.com/dioco-group/jenny-tts-dataset), run on the Mac by Piper: free and offline too.
+It is [Jenny (Dioco)](https://github.com/dioco-group/jenny-tts-dataset), spoken by Chatterbox Turbo on the Mac's GPU:
+free and offline too. It takes about 1 GB of disk, 600 MB of memory, and one or two seconds before each answer.
 
 ## Things to know
 

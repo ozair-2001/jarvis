@@ -16,10 +16,17 @@ import Testing
         frame(r["id"], bytes([r["id"]]) * 4); frame(r["id"], bytes([r["id"]]) * 2); frame(r["id"], b"")
     """
 
-    func engine(_ sink: FakeSink, _ fallback: FakeSpeech, python: String = "/usr/bin/python3") throws -> NaturalSpeech {
+    func engine(_ sink: FakeSink, _ fallback: FakeSpeech, python: String = "/usr/bin/python3",
+                clock: @escaping @Sendable () -> TimeInterval = { 0 }) throws -> NaturalSpeech {
         let script = FileManager.default.temporaryDirectory.appendingPathComponent("natural-\(UUID().uuidString).py")
         try Self.helper.write(to: script, atomically: true, encoding: .utf8)
-        return NaturalSpeech(install: .init(python: python, script: script.path, model: "none"), sink: sink, fallback: fallback)
+        return NaturalSpeech(install: .init(python: python, script: script.path, model: "none"), sink: sink, fallback: fallback, clock: clock)
+    }
+
+    final class Clock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var t: TimeInterval = 100
+        var now: TimeInterval { get { lock.withLock { t } } set { lock.withLock { t = newValue } } }
     }
 
     func waitUntil(_ cond: () -> Bool) async {
@@ -29,16 +36,21 @@ import Testing
 
     @Test func linesPlayInOrderAndCountAsAudibleUntilTheyEnd() async throws {
         let sink = FakeSink(), fallback = FakeSpeech()
-        let v = try engine(sink, fallback)
+        let time = Clock()
+        let v = try engine(sink, fallback, clock: { time.now })
         #expect(v.audible == false)
         v.speak("one")
-        #expect(v.audible == true, "from the moment it is asked")
+        #expect(v.preparing, "from the moment it is asked")
         v.speak("  ")
         v.speak("two")
         await waitUntil { sink.chunks.count == 4 }
         #expect(sink.chunks == [Data([1, 1, 1, 1]), Data([1, 1]), Data([2, 2, 2, 2]), Data([2, 2])])
-        await waitUntil { v.audible == false }
-        #expect(v.audible == false && fallback.spoken.isEmpty)
+        #expect(v.audible == true && !v.preparing)
+        time.now += 0.5
+        #expect(v.audible == true, "the echo")
+        time.now += 0.5
+        await waitUntil { !v.preparing }
+        #expect(v.audible == false && !v.preparing && fallback.spoken.isEmpty)
     }
 
     @Test func stopDropsWhatIsStillComing() async throws {

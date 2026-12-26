@@ -17,10 +17,13 @@ public protocol SpeechEngine: AnyObject {
     /// Whether it can be heard right now, the echo just after included; nil
     /// when the engine cannot tell. Read from the microphone's thread too.
     var audible: Bool? { get }
+    /// A line is on its way but not heard yet: `stop` can still call it off.
+    var preparing: Bool { get }
 }
 
 extension SpeechEngine {
     public var audible: Bool? { nil }
+    public var preparing: Bool { false }
 }
 
 /// What the user picked in Settings > Voice.
