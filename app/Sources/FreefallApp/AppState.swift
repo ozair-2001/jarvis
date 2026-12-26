@@ -1026,6 +1026,7 @@ final class AppState: ObservableObject {
         // The companion shows the brain's resting Listening only while the
         // mic is open; the stall stop (`checkMicrophoneAudio`) closes it too.
         s.microphoneOpen = { [weak self] in self.map { $0.listening || $0.live } ?? false }
+        s.maySpeakOverMicrophone = { [weak self] in self?.maySpeakWhileListening ?? false }
         s.events.task = { [weak self] t in self?.taskUpdated(t) }
         s.events.commandDone = { [weak self] c, out in
             if c.line.hasPrefix("type ") { self?.insertFinished(ok: out.ok, dryRun: c.mode == InputMode.dryRun.rawValue) }
@@ -1213,10 +1214,14 @@ final class AppState: ObservableObject {
         let gen = audioGeneration
         audioWatch.start(now: audioClock())
         audioWatchLock.unlock()
+        lastVoice = nil
+        var room: Data?  // the last chunk without Jarvis's own voice
         mic.onLevel = { [weak self] lv in
             DispatchQueue.main.async {
                 guard let self, self.audioGeneration == gen else { return }
-                self.overlay.model.setMicLevel(lv)
+                let own = !self.live && self.session?.speaker?.audible == true
+                if !own, lv >= Self.voiceLevel { self.lastVoice = self.audioClock() }
+                self.overlay.model.setMicLevel(own ? 0 : lv)
             }
         }
         mic.onChunk = { [weak self] c in
@@ -1227,7 +1232,14 @@ final class AppState: ObservableObject {
             guard current == gen else { return }
             if requiresLive && !self.live { return }
             self.audioSeq &+= 1
-            self.session?.sendAudio(c, seq: self.audioSeq)
+            // While Jarvis speaks the brain gets the room as it was just
+            // before, so it never takes Jarvis's voice for the user's. Not
+            // zeros: they would teach it that the room is silent.
+            var heard = c
+            if !requiresLive {
+                if self.session?.speaker?.audible == true { heard = room ?? Data(count: c.count) } else { room = c }
+            }
+            self.session?.sendAudio(heard, seq: self.audioSeq)
             self.noteAudio(gen, at: self.audioClock())
         }
         stopAudioWatch?()
@@ -1365,7 +1377,11 @@ final class AppState: ObservableObject {
     /// The talk shortcut went down: start listening, or end hands-free listening.
     func talkDown() {
         talkDownAt = nil
-        if handsFree { stopListening(); return }
+        if handsFree {
+            session?.stopSpeaking()
+            stopListening()
+            return
+        }
         talkDownAt = audioClock()
         startListening()
     }
@@ -1382,6 +1398,18 @@ final class AppState: ObservableObject {
         } else {
             stopListening()
         }
+    }
+
+    /// Louder than this is someone talking (AudioLevel.level, about -35 dBFS).
+    static let voiceLevel = 0.3
+    static let voiceQuiet: TimeInterval = 1
+    private var lastVoice: TimeInterval?
+
+    /// Hands-free, Jarvis may answer aloud, but never talks over the user;
+    /// while the talk keys are held it stays silent.
+    var maySpeakWhileListening: Bool {
+        guard handsFree, !live, session?.speaker?.audible != nil else { return false }
+        return lastVoice.map { audioClock() - $0 >= Self.voiceQuiet } ?? true
     }
 
     private func keepListening() {

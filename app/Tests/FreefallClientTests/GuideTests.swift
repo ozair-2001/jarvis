@@ -212,6 +212,60 @@ final class FakeSink: PCMSink {
         #expect(ClientSession(config: SessionConfig()).speaker == nil)
     }
 
+    func taskEnvelope(_ id: String, _ state: String, _ notes: [String] = []) -> Envelope {
+        Envelope(type: EventType.taskUpdated, ts: 0, data: ["task_id": .string(id), "state": .string(state), "title": "t",
+                                                            "notes": .array(notes.map { .string($0) })])
+    }
+
+    @MainActor @Test func aFinishedTaskSpeaksItsSummaryOnce() {
+        let s = ClientSession(config: SessionConfig())
+        let fake = FakeSpeech()
+        s.speaker = fake
+        s.handle(taskEnvelope("1", "done", ["An old task"]))  // listed again by a new connection
+        #expect(fake.spoken.isEmpty)
+        s.handle(taskEnvelope("2", "active"))
+        s.handle(taskEnvelope("2", "done", ["Opened YouTube."]))
+        s.handle(taskEnvelope("2", "done", ["Opened YouTube."]))
+        #expect(fake.spoken == ["Opened YouTube."])
+        // The say line was the answer: the summary would only repeat it.
+        s.handle(taskEnvelope("3", "active"))
+        s.handle(sayEnvelope("It is Tuesday."))
+        s.handle(taskEnvelope("3", "done", ["Told the user the day."]))
+        #expect(fake.spoken == ["Opened YouTube.", "It is Tuesday."])
+        for note in ["instant: scroll down", "done"] {
+            s.handle(taskEnvelope(note, "active"))
+            s.handle(taskEnvelope(note, "done", [note]))
+        }
+        s.handle(taskEnvelope("4", "active"))
+        s.handle(taskEnvelope("4", "stopped", ["Task failed"]))
+        #expect(fake.spoken.count == 2)
+    }
+
+    @MainActor @Test func anOpenMicrophoneKeepsItSilentUnlessTheAppAllows() {
+        let s = ClientSession(config: SessionConfig())
+        let fake = FakeSpeech()
+        s.speaker = fake
+        s.microphoneOpen = { true }
+        s.handle(sayEnvelope("held"))
+        #expect(fake.spoken.isEmpty)
+        s.maySpeakOverMicrophone = { true }
+        s.handle(sayEnvelope("hands-free"))
+        #expect(fake.spoken == ["hands-free"])
+    }
+
+    @Test func theOnDeviceVoiceCountsAsAudibleUntilItsEchoIsGone() {
+        let v = SystemSpeech()
+        let a = v.utterance("one")!, b = v.utterance("two")!
+        #expect(!v.audible(at: 10))
+        v.queued(a)
+        v.queued(b)
+        v.ended(a, at: 11)
+        #expect(v.audible(at: 20), "the second line still plays")
+        v.ended(b, at: 21)
+        #expect(v.audible(at: 21.5))
+        #expect(!v.audible(at: 21.7))
+    }
+
     @MainActor @Test func liveSessionsDoNotDoubleSpeak() throws {
         let s = ClientSession(config: SessionConfig())
         let fake = FakeSpeech()

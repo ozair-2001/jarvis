@@ -1,5 +1,5 @@
 import Foundation
-import FreefallClient
+@testable import FreefallClient
 import FreefallCore
 import Testing
 @testable import FreefallApp
@@ -423,4 +423,45 @@ private func runOverlayErrorReset(_ state: AppState) {
     state.startListening()
     state.stopListening()
     #expect(answers.isEmpty && state.overlay.model.confirm != nil)
+}
+
+private final class FakeVoice: SpeechEngine {
+    let name = "fake"
+    var audible: Bool? = false
+    var stops = 0
+    func speak(_ text: String) {}
+    func stop() { stops += 1 }
+}
+
+@MainActor @Test func handsFreeJarvisNeverHearsItselfNorTalksOverTheUser() async {
+    let mic = FakeMic()
+    let state = watchState(mic, speech: "whisper:small")
+    var now: TimeInterval = 10
+    state.audioClock = { now }
+    let voice = FakeVoice()
+    state.session!.speaker = voice
+
+    state.talkDown()
+    #expect(!state.maySpeakWhileListening, "silent while the keys are held")
+    state.talkUp()
+    #expect(state.handsFree && state.maySpeakWhileListening)
+
+    // The recording kept for the on-device fallback is what the brain gets.
+    state.session!.talk.begin(keeping: true)
+    mic.emit(Data([1, 1]))
+    voice.audible = true
+    mic.emit(Data([9, 9]))
+    voice.audible = false
+    mic.emit(Data([2, 2]))
+    #expect(state.session!.talk.copy == Data([1, 1, 1, 1, 2, 2]))
+
+    mic.onLevel?(0.6)
+    await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
+    #expect(!state.maySpeakWhileListening, "the user is talking")
+    now += 1.1
+    #expect(state.maySpeakWhileListening)
+
+    let before = voice.stops
+    state.talkDown()
+    #expect(!state.listening && voice.stops == before + 1, "the tap silences it too")
 }

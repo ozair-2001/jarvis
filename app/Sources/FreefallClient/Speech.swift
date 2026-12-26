@@ -14,6 +14,13 @@ public protocol SpeechEngine: AnyObject {
     func speak(_ text: String)
     /// Stop now and drop everything queued.
     func stop()
+    /// Whether it can be heard right now, the echo just after included; nil
+    /// when the engine cannot tell. Read from the microphone's thread too.
+    var audible: Bool? { get }
+}
+
+extension SpeechEngine {
+    public var audible: Bool? { nil }
 }
 
 /// What the user picked in Settings > Voice.
@@ -58,9 +65,14 @@ public enum Speech {
 
 // MARK: - On-device
 
-public final class SystemSpeech: SpeechEngine {
+public final class SystemSpeech: NSObject, SpeechEngine, AVSpeechSynthesizerDelegate {
     public let name = "system"
     let synth = AVSpeechSynthesizer()
+    /// Sound still on its way after the last word: wireless earphones, the room.
+    static let tailSeconds: TimeInterval = 0.6
+    private let lock = NSLock()
+    private var pending: [AVSpeechUtterance] = []
+    private var endedAt: TimeInterval?
     let voice: AVSpeechSynthesisVoice?
     let rate: Float
 
@@ -69,7 +81,28 @@ public final class SystemSpeech: SpeechEngine {
         // AVSpeechUtterance's own scale: 0...1, default 0.5.
         let lo = Double(AVSpeechUtteranceMinimumSpeechRate), hi = Double(AVSpeechUtteranceMaximumSpeechRate)
         self.rate = Float(lo + (hi - lo) * min(1, max(0, rate)))
+        super.init()
+        synth.delegate = self
     }
+
+    public var audible: Bool? { audible(at: ProcessInfo.processInfo.systemUptime) }
+
+    func audible(at now: TimeInterval) -> Bool {
+        lock.withLock { !pending.isEmpty || endedAt.map { now - $0 < Self.tailSeconds } ?? false }
+    }
+
+    func queued(_ u: AVSpeechUtterance) { lock.withLock { pending.append(u) } }
+
+    func ended(_ u: AVSpeechUtterance, at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.withLock {
+            guard let i = pending.firstIndex(where: { $0 === u }) else { return }  // dropped by stop()
+            pending.remove(at: i)
+            endedAt = now
+        }
+    }
+
+    public func speechSynthesizer(_: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) { ended(u) }
+    public func speechSynthesizer(_: AVSpeechSynthesizer, didCancel u: AVSpeechUtterance) { ended(u) }
 
     /// The utterance `speak` plays for a line; nil for a blank one.
     public func utterance(_ text: String) -> AVSpeechUtterance? {
@@ -83,10 +116,17 @@ public final class SystemSpeech: SpeechEngine {
 
     public func speak(_ text: String) {
         guard let u = utterance(text) else { return }
+        queued(u)
         synth.speak(u)  // queued after anything still speaking
     }
 
-    public func stop() { synth.stopSpeaking(at: .immediate) }
+    public func stop() {
+        lock.withLock {
+            if !pending.isEmpty { endedAt = ProcessInfo.processInfo.systemUptime }
+            pending.removeAll()
+        }
+        synth.stopSpeaking(at: .immediate)
+    }
 
     /// Installed voices for the Settings picker: (identifier, "Name (language)").
     public static var voices: [(id: String, name: String)] {

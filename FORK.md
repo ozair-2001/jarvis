@@ -41,6 +41,12 @@ With on-device speech (Settings > Voice), Jarvis acts on each phrase as you say 
 Each phrase can cost an extra planner turn. Turn it off with `act_while_speaking = false`; change the pause with
 `phrase_pause_ms = 700`. With cloud speech nothing starts before you let go, as before.
 
+## Spoken replies
+
+Settings > Voice > Speak replies reads out what Jarvis says and, when a task ends, its summary. The voice is one of the
+Mac's own: free, offline, no key. While you hold the talk shortcut it stays silent. Hands-free it answers aloud, waits
+while you talk, and does not listen while it speaks: to cut it off, press the talk shortcut or Esc, not your voice.
+
 ## Things to know
 
 - **Terms.** Anthropic's [legal and compliance page](https://code.claude.com/docs/en/legal-and-compliance)

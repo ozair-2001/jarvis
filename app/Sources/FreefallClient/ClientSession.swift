@@ -178,6 +178,14 @@ public final class ClientSession {
     /// held, or Live on). The app owns the microphone, so it answers; nil
     /// counts Live alone. Read on the main thread, where brain events land.
     public var microphoneOpen: (() -> Bool)?
+    /// Whether a reply may be spoken although the microphone is open: the app
+    /// then keeps Jarvis's own voice out of what it sends (nil: never).
+    public var maySpeakOverMicrophone: (() -> Bool)?
+    /// Tasks seen running here: only their end is spoken, never old ones a
+    /// new connection lists again.
+    private var runningTasks = Set<String>()
+    /// The last thing Jarvis did was say something: it has told the user already.
+    private var justSaid = false
     lazy var voice = VoicePlayer()
     var lastState: ClientState?
     var lastFocus: (role: String, title: String, context: String)?
@@ -950,6 +958,7 @@ public final class ClientSession {
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
+                speakResult(t)
                 events.task(t)
             }
         case EventType.axQuery:
@@ -1047,9 +1056,34 @@ public final class ClientSession {
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
     func say(_ text: String) {
         overlay?.model.say(text)
-        // Never into an open microphone: Jarvis would hear itself as the user.
-        if live == nil, !stopped, !(microphoneOpen?() ?? false) { speaker?.speak(text) }
+        speakAloud(text)
+        justSaid = true
         events.say(text)
+    }
+
+    /// Never into an open microphone, unless the app keeps it from hearing
+    /// this: Jarvis would take its own voice for the user's.
+    private func speakAloud(_ text: String) {
+        guard live == nil, !stopped, !(microphoneOpen?() ?? false) || (maySpeakOverMicrophone?() ?? false) else { return }
+        speaker?.speak(text)
+    }
+
+    /// A task ended well: speak its summary (its last note), unless a `say`
+    /// line just told the user. Instant commands show their result by
+    /// themselves, and a bare status is not a sentence.
+    private func speakResult(_ t: TaskUpdated) {
+        guard t.state == "done" else {
+            if t.state == "active" {
+                if runningTasks.insert(t.task_id).inserted { justSaid = false }
+            } else if t.state == "stopped" {
+                runningTasks.remove(t.task_id)
+            }
+            return
+        }
+        guard runningTasks.remove(t.task_id) != nil, !justSaid,
+              let summary = t.notes?.last?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !summary.isEmpty, !["done", "asked", "answered"].contains(summary), !summary.hasPrefix("instant: ") else { return }
+        speakAloud(summary)
     }
 
     /// Where ink may land: the target app's windows (the process the capture
@@ -1335,6 +1369,7 @@ public final class ClientSession {
         inFlight = nil
         busy = !queue.isEmpty
         lastRanCmd = cmd.cmd_id
+        justSaid = false
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
         // The local note may name another app: log and show it, never send it.
         // While the model may see Freefall the pill can land in a frame, so
